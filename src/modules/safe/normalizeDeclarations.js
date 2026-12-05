@@ -6,6 +6,8 @@
 // `var` is function-scoped and hoisted, so a bare `var x;` anywhere in the function and an
 // assignment statement `x = e;` mean exactly what `var x = e;` at the assignment means. The
 // first plain `x = e;` statement of the binding becomes the declaration; the bare declarators go.
+// That statement may sit in a nested block (`if (…) { x = e; … }`) when every use of x is inside
+// that block.
 import { evalCanSee } from './cleanup.js';
 
 export default {
@@ -28,10 +30,11 @@ export default {
         const st = a && a.parent;
         if (!a || a.type !== 'AssignmentExpression' || a.operator !== '=' || a.left !== r.identifier ||
             !st || st.type !== 'ExpressionStatement' || st.expression !== a || st.parentIndex == null) continue;
-        // only at the top level of the function body: declarations do not move into branches or loops
-        const fnBlock = v.scope.variableScope.block;
-        const body = fnBlock.type === 'Program' ? fnBlock : fnBlock.body;
-        if (st.parent !== body) continue;
+        // anywhere in the binding's own function (var is hoisted to it), as a statement of a list;
+        // inside a block only when every use is in that block, so it does not read as block-scoped
+        if (!Array.isArray(st.parent[st.parentKey])) continue;
+        const [lo, hi] = st.parent.range;
+        if (v.references.some((x) => x.identifier.range[0] < lo || x.identifier.range[1] > hi)) continue;
         // no read of x inside its own value (`x = x || {}` keeps its meaning either way, but stays as is)
         if (v.references.some((x) => x.isRead() && x.identifier.range[0] > a.right.range[0] && x.identifier.range[1] <= a.right.range[1])) continue;
         const declarators = v.defs.map((d) => d.node);
