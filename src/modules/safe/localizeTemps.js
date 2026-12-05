@@ -17,6 +17,13 @@
 // Then no code can observe the global: each call of the function writes it before reading it, and
 // nothing else reads it. The `var` lands at the top of the function; normalizeDeclarations then
 // moves it to the first assignment.
+//
+// Top-level code gets the same treatment: an implicit global used only in top-level code (no
+// function refers to it), read at least once (a write-only one is the script's output) and always
+// written before it is read gets a `var` (it stays a global, and
+// `var` changes only what `delete x` or a read before the first write would see, both excluded).
+// splitRedeclarations and constant inlining can then work on droppers that reuse one name for
+// several payload pieces (`S = '…'; S1 = S.split('~').join(''); … S = '…'; …`).
 import { inStatementList } from '../../ast.js';
 import { globalsEscape } from './cleanup.js';
 import { isHostGlobal } from '../../hostGlobals.js';
@@ -154,25 +161,32 @@ export default {
     for (const [name, refs] of byName) {
       if (isHostGlobal(name)) continue;
       const fnScope = refs[0].from.variableScope;
-      if (fnScope.type !== 'function') continue;
+      if (fnScope.type !== 'function' && fnScope.type !== 'global') continue;
       const fn = fnScope.block;
+      const top = fnScope.type === 'global';
       if (fn.type === 'ArrowFunctionExpression' || fn.generator || fn.async || fnScope.isStrict) continue;
       if (refs.some((r) => r.from.variableScope !== fnScope)) continue;
+      // a top-level global that is only written is the script's output (other scripts, WSF jobs): keep it
+      if (top && !refs.some((r) => r.isRead())) continue;
       if (refs.some((r) => r.identifier.parent.type === 'UnaryExpression' && r.identifier.parent.operator === 'delete')) continue;
-      if (fn.body.type !== 'BlockStatement' || !fn.body.body.length) continue;
-      if (refs.some((r) => r.isRead() && !dominated(r.identifier, fn.body))) continue;
-      if (calls(fn).some((c) => !callSafe(c, fn, new Set([fn])))) continue;
+      const body = top ? fn : fn.body;
+      if (body.type !== 'BlockStatement' && body.type !== 'Program') continue;
+      if (!body.body.length) continue;
+      if (refs.some((r) => r.isRead() && !dominated(r.identifier, body))) continue;
+      // top-level code cannot be re-entered; a function can, through anything it calls
+      if (!top && calls(fn).some((c) => !callSafe(c, fn, new Set([fn])))) continue;
       if (!perFn.has(fn)) perFn.set(fn, []);
       perFn.get(fn).push(name);
     }
 
     for (const [fn, names] of perFn) {
-      const first = fn.body.body[0];
+      const list = fn.type === 'Program' ? fn.body : fn.body.body;
+      const first = list.find((st) => !st.directive); // never in front of a 'use strict' prologue
       const decl = {
         type: 'VariableDeclaration', kind: 'var',
         declarations: names.map((n) => ({ type: 'VariableDeclarator', id: { type: 'Identifier', name: n }, init: null })),
       };
-      if (ctx.splice(first, [decl, first])) ctx.log(`localizeTemps: ${names.join(', ')} local to ${fn.id ? fn.id.name : 'a function'}`);
+      if (ctx.splice(first, [decl, first])) ctx.log(`localizeTemps: ${names.join(', ')} declared in ${fn.type === 'Program' ? 'the script' : fn.id ? fn.id.name : 'a function'}`);
     }
     return ctx.count;
   },

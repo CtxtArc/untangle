@@ -506,6 +506,17 @@ export const removeDeadCode = {
           const junk = selfFeedingTargets(v, scope);
           if (junk && junk.length && ctx.canReplaceAll(junk)) for (const t of junk) ctx.remove(t);
         };
+        // `var a = g();` with a never used: keep the call, drop the binding
+        if (v.defs.length === 1 && v.defs[0].type === 'Variable') {
+          const d = v.defs[0].node;
+          const decl = v.defs[0].parent;
+          if (d.id.type === 'Identifier' && d.init && !pure(d.init) && decl.declarations.length === 1 &&
+              inStatementList(decl) && v.references.every((r) => r.init && r.identifier === d.id) &&
+              !/^(Function|Class|Object)Expression$|^ArrowFunctionExpression$/.test(d.init.type)) {
+            if (ctx.canReplace(decl)) ctx.replace(decl, { type: 'ExpressionStatement', expression: d.init });
+            continue;
+          }
+        }
         const targets = [];
         const ownFns = [];
         // every value the binding can hold: declarator inits and plain assignments
