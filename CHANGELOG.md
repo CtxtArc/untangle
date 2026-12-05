@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.15.0
+
+- Droppers that reuse one name for several payload pieces (`S = '…'; S1 = S.split('~').join(''); …`
+  twice in a row) now fold completely: a LuaJIT loader went from 127 lines with three unresolved
+  `split/join` chains to 51 lines with its Lua script, exe and DLL as plain base64.
+  - `normalizeDeclarations` also moves a declaration to a first assignment inside a nested block,
+    when every use of the binding is inside that block.
+  - `localizeTemps` declares top-level implicit globals that are used only in top-level code, read
+    at least once and always written before being read.
+  - Both hand the result to `splitRedeclarations` and constant inlining.
+- `removeDeadCode`: an unused binding whose value has side effects keeps only the side effects
+  (`var sh = new ActiveXObject('WScript.Shell');` with `sh` unused → `new ActiveXObject(…);`).
+- Fix: `splitRedeclarations` renamed top-level vars even when the script reaches globals by name
+  (`this[k]`) or with `--keep-globals`, so `var S = …; S = S.split(…)…` lost the global `S`.
+
 ## 0.14.0
 
 - JScript.Encode / VBScript.Encode (screnc, `.jse` / `.vbe`, `#@~^…^#~@` blocks) is decoded on

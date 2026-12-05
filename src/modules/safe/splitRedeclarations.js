@@ -1,5 +1,5 @@
 import { isInside } from '../../utils.js';
-import { evalCanSee } from './cleanup.js';
+import { evalCanSee, globalsReachable } from './cleanup.js';
 
 // Give each re-definition of a `var` its own name when the definitions are straight-line:
 //   var s = 'a'; use(s); var s = 'b'; use(s);   ->   var s = 'a'; use(s); var s_1 = 'b'; use(s_1);
@@ -34,8 +34,11 @@ export default {
   run(ctx) {
     const { tree } = ctx;
     let names = null;
+    // top-level vars are properties of the global object: this[k] / window[k] could read them by name
+    const keepTop = ctx.options.keepGlobals || globalsReachable(tree);
     for (const scope of tree.scopeManager.scopes) {
       if (evalCanSee(scope)) continue; // renaming would break eval'd code that uses the name
+      if (keepTop && scope.type === 'global') continue;
       next: for (const v of scope.variables) {
         if (!v.defs.length) continue;
         const decls = [];

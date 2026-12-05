@@ -431,7 +431,7 @@ test('--rename: readable names from use, never changing behaviour', () => {
   assert.match(rn('function f(count) { var total = count + 1; return total; } use(f);'), /count/);
   assert.doesNotMatch(rn('function f(count) { var total = count + 1; return total; } use(f);', 'all'), /count|total/);
   // never: implicit globals, properties, eval-visible locals, globals reachable by name
-  assert.match(rn('_0xabc = f(); use(g(), _0xabc);'), /_0xabc/);
+  assert.match(rn('_0xabc = f(); function h() { return _0xabc; } use(g(), h);'), /_0xabc/);
   assert.match(rn('var o = { _0xabc: f() }; use(o._0xabc, o);', 'all'), /_0xabc: f\(\)[\s\S]*\._0xabc/);
   assert.match(rn('function f(_0xabc) { eval(s); return _0xabc; } use(f);'), /_0xabc/);
   assert.match(rn('var _0xabc = f(); eval(s); use(_0xabc);'), /_0xabc/);
@@ -678,4 +678,38 @@ test('CLI: .jse input, --decode-only, and the VBScript hint', async () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr.toString(), /--decode-only/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('droppers that reuse one name for several payload pieces fold completely', () => {
+  const st = (c) => deobfuscate(c).code;
+  const piece = (v) => `T = 't'; ${v} = D.createElement(T); S = '${v}~Q!U$J'; S1 = S.split('~').join(''); S2 = S1.split('!').join(''); ${v}.text = S2.split('$').join('');`;
+  // implicit globals, and the same with the declarations hoisted to the end
+  const body = `if (!fso.FileExists(p)) { ${piece('E')} ${piece('K')} save(E, K); }`;
+  const want = norm("if (!fso.FileExists(p)) { var E = D.createElement('t'); E.text = 'EQUJ'; var K = D.createElement('t'); K.text = 'KQUJ'; save(E, K); }");
+  assert.equal(st(body), want);
+  assert.equal(st(body + ' var T; var E; var S; var S1; var S2; var T; var K; var S; var S1; var S2;'), want);
+  // a declaration moves into a block only when every use is inside it
+  assert.equal(st('if (c) { a = g(); } log(a); var a;'), norm('if (c) { a = g(); } log(a); var a;'));
+});
+
+test('top-level implicit globals get a var only when nothing can tell', () => {
+  const st = (c) => deobfuscate(c).code;
+  assert.equal(st("S = 'a~b'; log(S.split('~').join(''));"), norm("log('ab');"));
+  assert.match(st("log(S); S = 'a';"), /log\(S\);\s*S = 'a';/);                              // read before the write: ReferenceError
+  assert.match(st("S = 'a'; function f() { return S; } log(S, f);"), /S = 'a'/);                // a function sees it
+  assert.match(st("S = 'a'; log(S); delete S;"), /S = 'a'/);                                    // delete works on implicit globals only
+  assert.match(st("S = 'a';"), /^S = 'a';$/);                                                   // only written: the script's output
+  assert.match(st("location = 'a'; log(location);"), /location = 'a'/);                        // host global
+  assert.match(st("'use strict'; S = 'a'; log(S);"), /S = 'a'/);                                // strict: the write throws
+  // a script that reaches globals by name keeps its top-level vars as they are
+  assert.equal(st("var S = 'a~b'; S = S.split('~').join(''); log(S); this[k]();"),
+    norm("var S = 'a~b'; S = S.split('~').join(''); log(S); this[k]();"));
+});
+
+test('an unused binding whose value has side effects keeps only the side effects', () => {
+  const st = (c) => deobfuscate(c).code;
+  assert.equal(st('function f() { var a = g(); return 1; } h(f);'), norm('function f() { g(); return 1; } h(f);'));
+  assert.equal(st('function f() { var a = g(), c = 2; return 1; } h(f);'), norm('function f() { g(); return 1; } h(f);'));
+  assert.equal(st('function f() { var a = g(); return a; } h(f);'), norm('function f() { return g(); } h(f);'));
+  assert.match(st('var t = g(); this[k]();'), /var t = g\(\)/); // a global reachable by name stays
 });
