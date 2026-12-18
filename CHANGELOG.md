@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `removeDeadCode` drops UMD-wrapped data tables used as padding:
+  `(function (p, k) { p[k] = {…}; }).apply(this, typeof module === "object" && … ? [module, "…"] : [this.NS || (this.NS = {}), "…"])`
+  and the `.call(this, NS, "k")` form, when the body only writes pure values onto its parameters and
+  nothing else reads `NS` (or `module`/`exports`). A CAB/LuaJIT dropper padded with 70 copies of the
+  asmdb x86 table went from 22,349 lines to 45.
+- `--extract-blobs` identifies Microsoft Cabinet payloads and lists their compression and file names
+  (`Microsoft Cabinet, LZX, 3 file(s): x.exe (233984 B), lua51.dll (763392 B), …`).
+
 ## 0.15.0
 
 - Droppers that reuse one name for several payload pieces (`S = '…'; S1 = S.split('~').join(''); …`

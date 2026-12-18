@@ -8,7 +8,7 @@ import { Tree, walk } from './ast.js';
 
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
-function identify(buf) {
+export function identify(buf) {
   const s = buf.subarray(0, 8);
   if (s[0] === 0x4d && s[1] === 0x5a) {
     try {
@@ -29,6 +29,7 @@ function identify(buf) {
   if (buf.toString('latin1', 0, 4) === '\x1bLua') return 'Lua bytecode';
   if (buf.toString('latin1', 0, 6) === 'Rar!\x1a\x07') return 'RAR';
   if (buf.toString('latin1', 0, 6) === '7z\xbc\xaf\x27\x1c') return '7z';
+  if (buf.toString('latin1', 0, 4) === 'MSCF') return describeCab(buf);
   const text = buf.subarray(0, 4096).toString('utf8');
   if (!/[\x00-\x08\x0e-\x1f]/.test(text)) {
     // whole payload (up to 4 MB): packed scripts often open with one long data literal
@@ -36,6 +37,32 @@ function identify(buf) {
     return lang ? `text (${lang})` : 'text';
   }
   return 'data';
+}
+
+/** Microsoft Cabinet (expand.exe / extrac32 droppers): compression and the stored file names. */
+function describeCab(buf) {
+  try {
+    const coffFiles = buf.readUInt32LE(16);
+    const nFolders = buf.readUInt16LE(26);
+    const nFiles = buf.readUInt16LE(28);
+    const flags = buf.readUInt16LE(30);
+    let folder = 36;
+    if (flags & 4) folder = 36 + 4 + buf.readUInt16LE(36); // skip cbCFHeader/cbCFFolder/cbCFData + header reserve
+    const comp = nFolders ? buf.readUInt16LE(folder + 6) & 0x0f : -1;
+    const method = { 0: 'stored', 1: 'MSZIP', 2: 'Quantum', 3: 'LZX' }[comp] || `method ${comp}`;
+    const files = [];
+    let o = coffFiles;
+    for (let i = 0; i < nFiles && i < 16; i++) {
+      const size = buf.readUInt32LE(o);
+      const end = buf.indexOf(0, o + 16);
+      if (end < 0) break;
+      files.push(`${buf.toString('latin1', o + 16, end)} (${size} B)`);
+      o = end + 1;
+    }
+    return `Microsoft Cabinet, ${method}, ${nFiles} file(s): ${files.join(', ')}${nFiles > 16 ? ', ...' : ''}`;
+  } catch {
+    return 'Microsoft Cabinet (truncated)';
+  }
 }
 
 const count = (s, re) => (s.match(re) || []).length;

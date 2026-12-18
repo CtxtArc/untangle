@@ -390,6 +390,47 @@ test('dead IIFEs that only write onto their own fresh arguments', () => {
   for (const c of kept) assert.match(st(c + ' go();'), /function \(a/, c);
 });
 
+test('dead UMD data exports onto module or an unread global namespace', () => {
+  const st = (c, o) => deobfuscate(c, o).code;
+  const umd = (body, tail = '') => '(function ($p, $as) { ' + body + ' }).apply(this, typeof module === "object" && module && module.exports ' +
+    '? [module, "exports"] : [this.asmdb || (this.asmdb = {}), "x86data"]);' + tail;
+  // asmdb padding (repeated, with the export branch) disappears
+  assert.equal(st(umd('$p[$as] = { arch: ["ANY"], ext: [{ n: "AVX" }, { n: "SSE" }] };') + umd('$p[$as] = { q: 1 };') + ' go();'), norm('go();'));
+  // .call form, bare global namespace, string key passed as an argument
+  assert.equal(st('(function (ns, k) { ns[k] = [1, 2]; }).call(this, NS || (NS = {}), "t"); go();'), norm('go();'));
+  assert.equal(st('(function (ns) { ns.t = "v"; }).call(this, this.NS); go();'), norm('go();'));
+  const kept = [
+    umd('$p[$as] = { q: 1 };', ' use(asmdb);'),                     // namespace read as a global
+    umd('$p[$as] = { q: 1 };', ' use(this.asmdb.x86data);'),        // read through this
+    umd('$p[$as] = { q: 1 };', ' use(module.exports);'),          // CommonJS consumer
+    umd('$p[$as] = f();'),                                          // value has effects
+    umd('$p[$as] = { q: 1 }; log();'),                              // any other statement
+    umd('$p[$as] = { q: 1 }; this.y = 1;'),                         // body uses its receiver
+    umd('$p.__proto__ = { q: 1 };'),                                // prototype change
+    '(function (ns) { ns.t = 1; }).call(this, getNS());',           // target not a sink
+    '(function (ns) { ns.t = 1; }).call(this, NS || (NS = { a: f() }));', // namespace init has effects
+    '(function (ns) { ns.t = 1; }).apply(this, args);',             // unknown argument list
+    '(function (ns) { ns.t = 1; }).call(this, NS); this[k]();',     // globals reachable by computed name
+  ];
+  for (const c of kept) assert.match(st(c + ' go();'), /function \((\$p|ns)/, c);
+  assert.match(st(umd('$p[$as] = { q: 1 };') + ' go();', { keepGlobals: true }), /function \(\$p/);
+});
+
+test('blob identification: Microsoft Cabinet lists its files', async () => {
+  const { identify } = await import('../src/blobs.js');
+  const name = Buffer.from('a.exe\0', 'latin1');
+  const h = Buffer.alloc(44);
+  h.write('MSCF', 0, 'latin1');
+  h.writeUInt32LE(44 + 16 + name.length, 8);     // cbCabinet
+  h.writeUInt32LE(44, 16);                       // coffFiles
+  h.writeUInt16LE(1, 26);                        // cFolders
+  h.writeUInt16LE(1, 28);                        // cFiles
+  h.writeUInt16LE(3, 36 + 6);                    // CFFOLDER.typeCompress = LZX
+  const f = Buffer.alloc(16);
+  f.writeUInt32LE(1234, 0);
+  assert.equal(identify(Buffer.concat([h, f, name])), 'Microsoft Cabinet, LZX, 1 file(s): a.exe (1234 B)');
+});
+
 test('empty branches', () => {
   const st = (c) => deobfuscate(c).code;
   assert.equal(st('if (f(a)) {} else { g(); }'), norm('if (!f(a)) { g(); }'));
