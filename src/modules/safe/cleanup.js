@@ -445,6 +445,157 @@ export function deadIIFE(stmt, tree) {
   return true;
 }
 
+// --- dead UMD data exports -----------------------------------------------------------------------
+// Padding copied from UMD-wrapped data libraries (asmdb tables and the like):
+//   (function (p, k) { p[k] = { ...big literal... }; }).apply(this,
+//     typeof module === "object" && module && module.exports ? [module, "exports"]
+//                                                            : [this.NS || (this.NS = {}), "name"]);
+// Every branch hands the body either fresh values, primitive keys, or a "sink": `module` /
+// `exports`, or a global namespace `NS` / `this.NS` (optionally created with `NS || (NS = {})`).
+// The body only writes pure values onto its parameters. When nothing anywhere else reads the sink
+// names, no later behaviour can depend on the call, so the whole statement is dead.
+
+const MODULE_SINKS = new Set(['module', 'exports']);
+
+/** Name of a global binding written as `NS` (unresolved) or top-level `this.NS`; NOT otherwise. */
+function globalName(tree, n) {
+  if (n.type === 'Identifier') return !n.variable && !(n.reference && n.reference.resolved) ? n.name : NOT;
+  if (n.type === 'MemberExpression' && n.object.type === 'ThisExpression' && !thisOwner(tree, n.object)) return propName(n);
+  return NOT;
+}
+
+/** `module`, `NS`, `this.NS`, `NS || (NS = {})`: the global name it lands on, or null. */
+function sinkName(tree, a) {
+  if (a.type === 'LogicalExpression' && a.operator === '||' && a.right.type === 'AssignmentExpression' &&
+      a.right.operator === '=' && a.right.right.type === 'ObjectExpression' && a.right.right.properties.length === 0) {
+    const l = globalName(tree, a.left);
+    return l !== NOT && l === globalName(tree, a.right.left) ? l : null;
+  }
+  const n = globalName(tree, a);
+  return n === NOT ? null : n;
+}
+
+/** Argument lists `.apply(this, X)` can pass: X an array, or `test ? X1 : X2` with a pure test. */
+function applyLists(x) {
+  if (!x) return [[]];
+  if (x.type === 'ArrayExpression') return x.elements.every((e) => e && e.type !== 'SpreadElement') ? [x.elements] : null;
+  if (x.type === 'ConditionalExpression' && sideEffectFree(x.test)) {
+    const a = applyLists(x.consequent);
+    const b = applyLists(x.alternate);
+    return a && b ? [...a, ...b] : null;
+  }
+  return null;
+}
+
+const isPrimitiveLiteral = (n) => n.type === 'Literal' && !n.regex && (typeof n.value === 'string' || typeof n.value === 'number');
+
+/** Does `fn` only write pure values onto params bound per `args`? Returns the sink names used, or null. */
+function writesOnlyParams(tree, fn, scope, args) {
+  const kinds = new Map();
+  const keys = new Map(); // param variable -> static key string (primitive argument or unpassed)
+  const sinks = new Set();
+  for (let i = 0; i < fn.params.length; i++) {
+    const v = scope.set.get(fn.params[i].name);
+    if (!v) continue;
+    const a = args[i];
+    if (!a) { kinds.set(v, 'undefined'); keys.set(v, 'undefined'); continue; }
+    if (isPrimitiveLiteral(a)) { kinds.set(v, 'key'); keys.set(v, String(a.value)); continue; }
+    const fk = freshKind(a);
+    if (fk) { kinds.set(v, fk); continue; }
+    const sink = sinkName(tree, a);
+    if (!sink) return null;
+    sinks.add(sink);
+    kinds.set(v, 'sink');
+  }
+  if (args.slice(fn.params.length).some((a) => !sideEffectFree(a) && !sinkName(tree, a))) return null;
+  const paramOf = (id) => id.type === 'Identifier' && id.variable && kinds.has(id.variable) ? id.variable : null;
+  const keyOf = (m) => {
+    if (!m.computed) return m.property.type === 'Identifier' ? m.property.name : NOT;
+    const k = m.property;
+    if (isPrimitiveLiteral(k)) return String(k.value);
+    const v = paramOf(k);
+    return v && keys.has(v) ? keys.get(v) : NOT;
+  };
+  for (const st of fn.body.body) {
+    if (st.type === 'EmptyStatement') continue;
+    if (st.type === 'VariableDeclaration' && st.kind === 'var' &&
+        st.declarations.every((d) => d.id.type === 'Identifier' && !paramOf(d.id) && sideEffectFree(d.init))) continue;
+    if (st.type !== 'ExpressionStatement') return null;
+    const e = st.expression;
+    if (e.type !== 'AssignmentExpression' || e.operator !== '=' || e.left.type !== 'MemberExpression' || !sideEffectFree(e.right)) return null;
+    const v = paramOf(e.left.object);
+    if (!v) return null;
+    const kind = kinds.get(v);
+    const key = keyOf(e.left);
+    if (key === NOT || kind === 'undefined' || kind === 'key') return null;
+    if (kind === 'function' && FN_READONLY.has(key)) return null;
+    if ((kind === 'object' || kind === 'sink') && key === '__proto__') return null;
+    if (kind === 'array' && key === 'length') return null;
+  }
+  for (const [v, kind] of kinds) {
+    for (const r of v.references) {
+      if (r.isWrite()) return null;
+      const id = r.identifier;
+      const m = id.parent;
+      if (kind !== 'key' && m.type === 'MemberExpression' && m.object === id && m.parent.type === 'AssignmentExpression' && m.parent.left === m) continue;
+      if (keys.has(v) && m.type === 'MemberExpression' && m.property === id && m.computed) continue;
+      return null;
+    }
+  }
+  return sinks;
+}
+
+/** `(function (...) { ... }).apply(this, lists)` / `.call(this, ...)` writing only onto sinks. Returns { args, sinks } or null. */
+export function deadUMD(stmt, tree) {
+  if (stmt.type !== 'ExpressionStatement') return null;
+  const call = stmt.expression;
+  if (call.type !== 'CallExpression' || call.optional) return null;
+  const c = call.callee;
+  if (c.type !== 'MemberExpression' || c.computed || !['apply', 'call'].includes(c.property.name)) return null;
+  const fn = c.object;
+  if (fn.type !== 'FunctionExpression' || fn.async || fn.generator || fn.body.type !== 'BlockStatement') return null;
+  if (!fn.params.every((p) => p.type === 'Identifier')) return null;
+  const thisArg = call.arguments[0];
+  if (thisArg && thisArg.type !== 'ThisExpression' && !sideEffectFree(thisArg)) return null;
+  const scope = tree.scopeManager.acquire(fn);
+  if (!scope || evalCanSee(scope)) return null;
+  if (tree.ofType('ThisExpression').some((t) => isInside(t, fn) && thisOwner(tree, t) === fn)) return null; // body uses its receiver
+  const lists = c.property.name === 'call' ? [call.arguments.slice(1)] : (call.arguments.length > 2 ? null : applyLists(call.arguments[1]));
+  if (!lists) return null;
+  const sinks = new Set();
+  for (const args of lists) {
+    const s = writesOnlyParams(tree, fn, scope, args);
+    if (!s) return null;
+    for (const n of s) sinks.add(n);
+  }
+  return { args: call.arguments, sinks };
+}
+
+/** Drop dead UMD statements whose sink names nothing else reads. */
+function removeDeadUMD(ctx) {
+  const { tree } = ctx;
+  const found = [];
+  for (const st of tree.ofType('ExpressionStatement')) {
+    if (!inStatementList(st) || !ctx.canReplace(st)) continue;
+    const d = deadUMD(st, tree);
+    if (d) found.push({ st, ...d });
+  }
+  if (!found.length) return;
+  const needsGlobals = found.some((f) => [...f.sinks].some((n) => !MODULE_SINKS.has(n)));
+  if (needsGlobals && (ctx.options.keepGlobals || globalsEscape(tree))) return;
+  const names = new Set(found.flatMap((f) => [...f.sinks]));
+  const inSinkArgs = (n) => found.some((f) => f.args.some((a) => isInside(n, a)));
+  const read = new Set();
+  for (const n of tree.ofType('Identifier', 'MemberExpression')) {
+    const name = globalName(tree, n);
+    if (name === NOT || !names.has(name)) continue;
+    if (n.type === 'Identifier' && n.parent.type === 'MemberExpression' && n.parent.property === n && !n.parent.computed) continue;
+    if (n.type === 'Identifier' && n.parent.type === 'Property' && n.parent.key === n && !n.parent.computed) continue;
+    if (!inSinkArgs(n)) read.add(name);
+  }
+  for (const f of found) if (![...f.sinks].some((n) => read.has(n))) ctx.remove(f.st);
+}
+
 // Remove bindings nothing reads: every declaration (a binding may be declared many times,
 // as junk generators love to do) plus every statement that merely writes to it. All or nothing.
 export const removeDeadCode = {
@@ -458,6 +609,9 @@ export const removeDeadCode = {
     for (const st of tree.ofType('ExpressionStatement')) {
       if (inStatementList(st) && ctx.canReplace(st) && deadIIFE(st, tree)) ctx.remove(st);
     }
+
+    // UMD-wrapped data tables exported onto `module` or a global namespace nothing reads
+    removeDeadUMD(ctx);
 
     // script globals created as `this.NAME = ...` (and read as plain `NAME`)
     if (!ctx.options.keepGlobals && !globalsEscape(tree)) {
