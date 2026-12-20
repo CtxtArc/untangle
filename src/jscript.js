@@ -5,14 +5,71 @@
 // `call = v` becomes an assignment to a marker property of the call, `call.__untangle_callset__ = v`,
 // which parses and which every module treats as an opaque write through an unknown object. On
 // output the marker is removed again, so the code reads exactly as written.
+//
+// Nameless function declaration: `function (a) { … }` where a statement is expected. WSH accepts it
+// (a declaration that binds no name, so nothing can ever call it); ECMAScript requires a name.
+// Padding generators paste whole webpack modules this way. Each one the parser stops at is wrapped
+// as `(function (a) { … });`: an expression statement that, like the original, runs nothing.
 import * as espree from 'espree';
 
 export const CALLSET = '__untangle_callset__';
 const ASSIGN = new Set(['=', '+=', '-=', '*=', '/=', '%=', '<<=', '>>=', '>>>=', '&=', '|=', '^=', '**=', '&&=', '||=', '??=']);
 const NOT_CALL = new Set(['if', 'while', 'for', 'switch', 'catch', 'with', 'function', 'return', 'typeof', 'void', 'delete', 'in', 'of', 'new']);
 
-/** Rewrite JScript call-assignments; returns { code, count }. Leaves the source alone if it cannot tokenise it. */
+/** Rewrite JScript-only syntax; returns { code, count, anonymous }. Leaves the source alone if it cannot tokenise it. */
 export function toStandard(src) {
+  const calls = callAssignments(src);
+  const anon = wrapAnonymousDeclarations(calls.code);
+  return { code: anon.code, count: calls.count, anonymous: anon.count };
+}
+
+const MAX_ANON = 10000;
+
+/** Wrap each nameless `function (…) { … }` statement the parser rejects in parentheses. */
+export function wrapAnonymousDeclarations(src) {
+  let code = src;
+  let count = 0;
+  for (;;) {
+    let err;
+    try {
+      espree.parse(code, { ecmaVersion: 'latest', sourceType: 'script' });
+      return { code, count };
+    } catch (e) {
+      err = e;
+    }
+    if (count >= MAX_ANON || typeof err.index !== 'number' || code[err.index] !== '(') return { code, count };
+    let tokens;
+    try {
+      tokens = espree.tokenize(code, { ecmaVersion: 'latest', range: true });
+    } catch {
+      return { code, count };
+    }
+    const at = tokens.findIndex((t) => t.range[0] === err.index);
+    if (at < 1 || tokens[at - 1].type !== 'Keyword' || tokens[at - 1].value !== 'function') return { code, count };
+    const close = (open) => { // index of the bracket token closing tokens[open]
+      const pair = { '(': ')', '{': '}', '[': ']' };
+      let depth = 0;
+      for (let i = open; i < tokens.length; i++) {
+        const v = tokens[i].type === 'Punctuator' ? tokens[i].value : null;
+        if (v === '(' || v === '{' || v === '[' || v === '${') depth++;
+        else if (v === ')' || v === '}' || v === ']') {
+          if (--depth === 0) return v === pair[tokens[open].value] ? i : -1;
+        }
+      }
+      return -1;
+    };
+    const params = close(at);
+    if (params < 0 || !tokens[params + 1] || tokens[params + 1].value !== '{') return { code, count };
+    const body = close(params + 1);
+    if (body < 0) return { code, count };
+    const start = tokens[at - 1].range[0];
+    const end = tokens[body].range[1];
+    code = code.slice(0, start) + '(' + code.slice(start, end) + ');' + code.slice(end);
+    count++;
+  }
+}
+
+function callAssignments(src) {
   let tokens;
   try {
     tokens = espree.tokenize(src, { ecmaVersion: 'latest', range: true });

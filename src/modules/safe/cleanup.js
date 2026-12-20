@@ -123,8 +123,9 @@ export function evalCanSee(scope) {
 /** Can a script reach global-object properties by computed name, through an alias of the global, or from setTimeout('…') code? */
 export function globalsReachable(tree) {
   if (tree.sourceType !== 'script') return true;
-  if (tree.scopeManager.scopes.some((s) => s.type === 'with')) return true;
-  return stringCodeSink(tree) || globalObjectEscapes(tree);
+  const dead = deadFunctions(tree);
+  if (tree.scopeManager.scopes.some((s) => s.type === 'with' && !insideAny(s.block, dead))) return true;
+  return stringCodeSink(tree, dead) || globalObjectEscapes(tree, dead);
 }
 
 const GLOBAL_ALIASES = new Set(['window', 'self', 'globalThis', 'top', 'parent', 'frames']);
@@ -144,10 +145,11 @@ function thisOwner(tree, n) {
  * `var root = this;` only count when that inner `this` / alias is itself used by computed name or
  * passed on.
  */
-function globalObjectEscapes(tree) {
+function globalObjectEscapes(tree, dead = new Set()) {
   const thisByOwner = new Map();
   const roots = [];
   for (const n of tree.nodes) {
+    if ((n.type === 'ThisExpression' || n.type === 'Identifier') && insideAny(n, dead)) continue;
     if (n.type === 'ThisExpression') {
       const o = thisOwner(tree, n);
       if (!o) roots.push(n);
@@ -192,8 +194,9 @@ function globalObjectEscapes(tree) {
 const STRING_CODE_SINKS = new Set(['setTimeout', 'setInterval', 'setImmediate', 'execScript']);
 
 /** setTimeout('f()', 10): a string of code that runs in the global scope and can name any global. */
-function stringCodeSink(tree) {
+function stringCodeSink(tree, dead = new Set()) {
   for (const call of tree.ofType('CallExpression')) {
+    if (insideAny(call, dead)) continue;
     const c = call.callee;
     const named = (c.type === 'Identifier' && STRING_CODE_SINKS.has(c.name) && !c.variable) ||
       (c.type === 'MemberExpression' && !c.computed && STRING_CODE_SINKS.has(c.property.name) &&
@@ -211,13 +214,47 @@ function stringCodeSink(tree) {
  * Can a script reach global-object properties by computed name, through an alias of the global,
  * or from code that is only a string here (eval, setTimeout('...'))?
  */
+/**
+ * Function declarations whose body can never run: the binding is never read outside the function's
+ * own body (recursion keeps nothing alive), and it is declared once. Code inside them cannot leak the
+ * global object, so the escape checks below skip it. Padding generators paste whole libraries
+ * (jQuery, Modernizr, consent banners) as such functions; their `window`/`setTimeout` uses must not
+ * block removal of the padding itself. WSH can call globals by name as COM event handlers
+ * (`WScript.ConnectObject(o, "pre_")`, `WScript.CreateObject(progid, "pre_")`): then none is dead.
+ */
+function deadFunctions(tree) {
+  const dead = new Set();
+  for (const call of tree.ofType('CallExpression')) {
+    const c = call.callee;
+    if (c.type !== 'MemberExpression' || c.computed) continue;
+    const name = c.property.name;
+    if (name === 'ConnectObject' || (name === 'CreateObject' && call.arguments.length > 1)) return dead;
+  }
+  for (const fn of tree.ofType('FunctionDeclaration')) {
+    if (!fn.id || !fn.id.variable) continue;
+    const v = fn.id.variable;
+    if (v.defs.length !== 1) continue;
+    if (v.references.some((r) => !isInside(r.identifier, fn.body))) continue;
+    dead.add(fn);
+  }
+  return dead;
+}
+
+function insideAny(n, set) {
+  if (!set.size) return false;
+  for (let p = n.parent; p; p = p.parent) if (set.has(p)) return true;
+  return false;
+}
+
 export function globalsEscape(tree) {
   if (tree.sourceType !== 'script') return true;
+  const dead = deadFunctions(tree);
   for (const s of tree.scopeManager.scopes) {
+    if (insideAny(s.block, dead) || dead.has(s.block)) continue;
     if (s.type === 'with') return true;
     if (s.references.some((r) => r.identifier.name === 'eval' && !r.resolved)) return true;
   }
-  return stringCodeSink(tree) || globalObjectEscapes(tree);
+  return stringCodeSink(tree, dead) || globalObjectEscapes(tree, dead);
 }
 
 /** A value that is a brand-new object/array (or a primitive), so writes to its properties can't leak. */
@@ -270,11 +307,17 @@ function globalPropertyDefs(tree, pure) {
 
 const VALUE_CTORS = new Set(['String', 'Number', 'Boolean']);
 
-function junkExprHook(isV) {
+function junkExprHook(isV, fresh = false) {
   const hook = (n) => {
     switch (n.type) {
       case 'AssignmentExpression':
-        return isV(n.left) && sideEffectFree(n.right, hook);
+        if (isV(n.left)) return sideEffectFree(n.right, hook);
+        // v.key = <pure> where v only ever holds fresh object literals: no setter can run
+        if (fresh && n.operator === '=' && n.left.type === 'MemberExpression' && isV(n.left.object)) {
+          const key = propName(n.left);
+          return key !== NOT && key !== '__proto__' && sideEffectFree(n.right, hook);
+        }
+        return false;
       case 'UpdateExpression':
         return isV(n.argument);
       case 'CallExpression': {
@@ -345,10 +388,17 @@ function junkRoot(id, stop, isV, hook) {
   return best;
 }
 
-function selfFeedingTargets(v, scope) {
+/** Does v only ever hold plain object/array literals (so writing its properties runs no code)? */
+function freshObject(v) {
+  const plain = (n) => n && (n.type === 'ObjectExpression' || n.type === 'ArrayExpression') && freshKind(n) !== null;
+  return v.defs.every((d) => d.type === 'Variable' && plain(d.node.init)) &&
+    v.references.every((r) => !r.isWrite() || r.init || (r.writeExpr && plain(r.writeExpr)));
+}
+
+function selfFeedingTargets(v, scope, fresh = false) {
   if (!v.defs.length || !v.defs.every((d) => d.type === 'Variable' && d.parent.kind === 'var' && d.name.type === 'Identifier')) return null;
   const isV = (n) => n.type === 'Identifier' && n.variable === v;
-  const hook = junkExprHook(isV);
+  const hook = junkExprHook(isV, fresh);
   const stop = scope.block;
   const ids = [...v.defs.map((d) => d.name), ...v.references.map((r) => r.identifier)];
   const targets = [];
@@ -657,7 +707,7 @@ export const removeDeadCode = {
         if (!v.defs.length) continue;
         // not plainly dead: maybe every read of v only feeds further writes to v
         const fallback = () => {
-          const junk = selfFeedingTargets(v, scope);
+          const junk = selfFeedingTargets(v, scope, freshObject(v));
           if (junk && junk.length && ctx.canReplaceAll(junk)) for (const t of junk) ctx.remove(t);
         };
         // `var a = g();` with a never used: keep the call, drop the binding

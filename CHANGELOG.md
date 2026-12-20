@@ -7,6 +7,17 @@
   and the `.call(this, NS, "k")` form, when the body only writes pure values onto its parameters and
   nothing else reads `NS` (or `module`/`exports`). A CAB/LuaJIT dropper padded with 70 copies of the
   asmdb x86 table went from 22,349 lines to 45.
+- JScript nameless function declarations (`function (t, e, n) { … }` where a statement is expected,
+  as WSH allows) no longer stop the parser: each one espree rejects is wrapped as
+  `(function (…) { … });`, which also runs nothing, and is then dropped as dead code.
+- Global-escape checks ignore code inside function declarations that are never read outside their
+  own body: a pasted jQuery/Modernizr/consent-banner library that touches `window`, `setTimeout` or
+  `Function` no longer keeps every unused global alive. Disabled when the script registers WSH event
+  sinks (`WScript.ConnectObject`, two-argument `WScript.CreateObject`), which call globals by name.
+- `removeDeadCode` drops objects that are only read to build themselves
+  (`var N = {}; N.a = {…}; N.b = { y: [N.a] };`) when the binding only ever holds plain literals.
+- A NetSupport RAT dropper padded with jQuery, Modernizr, WCP consent and Skype page data went from a
+  parse error to 58 lines.
 - `--extract-blobs` identifies Microsoft Cabinet payloads and lists their compression and file names
   (`Microsoft Cabinet, LZX, 3 file(s): x.exe (233984 B), lua51.dll (763392 B), …`).
 

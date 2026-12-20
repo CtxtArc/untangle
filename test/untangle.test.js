@@ -431,6 +431,47 @@ test('blob identification: Microsoft Cabinet lists its files', async () => {
   assert.equal(identify(Buffer.concat([h, f, name])), 'Microsoft Cabinet, LZX, 1 file(s): a.exe (1234 B)');
 });
 
+test('JScript nameless function declarations parse and drop out', () => {
+  const st = (c) => deobfuscate(c).code;
+  // WSH accepts `function (a) {...}` as a statement; it binds nothing and never runs
+  assert.equal(st('function pad() { function (t, e, n) { var i = n(1); } } go();'), norm('go();'));
+  assert.equal(st('function (a) { return a; } go();'), norm('go();'));
+  assert.equal(st('if (x) { function (a) { b(); } } go();'), norm('x;\ngo();')); // the read of x may throw, so it stays
+  // nested: the parser stops at each one in turn
+  assert.equal(st('function (a) { function (b) { c(); } } go();'), norm('go();'));
+  // named declarations and real function expressions are untouched
+  assert.equal(st('function f() { return 1; } go(f);'), norm('function f() {\n  return 1;\n}\ngo(f);'));
+  // still a syntax error when the `(` does not follow `function`
+  assert.throws(() => deobfuscate('go((;'));
+});
+
+test('library padding in uncalled functions does not count as reaching globals', () => {
+  const st = (c, o) => deobfuscate(c, o).code;
+  const lib = 'function pad(e) { var w = window; setTimeout(e, 1); this.x = 1; return w[e]; } ';
+  // pad() is never called: its window/setTimeout/this uses cannot leak the global object
+  assert.equal(st(lib + 'function other() { return 1; } var u = 1; go();'), norm('go();'));
+  // called somewhere: globals may be reached by computed name, top-level bindings stay
+  assert.match(st(lib + 'function other() { return 1; } pad("k"); go();'), /function other/);
+  // recursion alone does not keep a function alive
+  assert.equal(st('function pad(e) { return window[e] || pad(e); } function other() {} go();'), norm('go();'));
+  // WSH event sinks call globals by name
+  assert.match(st(lib + 'function ev_OnDone() { done(); } WScript.ConnectObject(o, "ev_"); go();'), /function ev_OnDone/);
+  assert.match(st(lib + 'function ev_OnDone() { done(); } var o = WScript.CreateObject("X.Y", "ev_"); go(o);'), /function ev_OnDone/);
+});
+
+test('fresh objects only read to build themselves are junk', () => {
+  const st = (c) => deobfuscate(c).code;
+  assert.equal(st('var N = {}; N.a = { x: 1 }; N.b = { y: [N.a] }; N["c"] = [N.b, "s"]; go();'), norm('go();'));
+  const kept = [
+    'var N = {}; N.a = { x: 1 }; N.b = [N.a]; go(N.b);',   // really read
+    'var N = {}; N.a = 1; N.b = [N.a]; N.c = f();',        // a value with effects
+    'var N = {}; N.__proto__ = { x: 1 }; N.b = [N.x];',    // prototype change
+    'var N = g(); N.a = 1; N.b = [N.a];',                  // not known to be a plain object
+    'var N = {}; N.a = 1; N[k()] = [N.a];',                // computed key with effects
+  ];
+  for (const c of kept) assert.match(st(c + ' go();'), /var N/, c);
+});
+
 test('empty branches', () => {
   const st = (c) => deobfuscate(c).code;
   assert.equal(st('if (f(a)) {} else { g(); }'), norm('if (!f(a)) { g(); }'));

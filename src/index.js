@@ -93,6 +93,7 @@ export function deobfuscate(code, userOptions = {}) {
 
   const jscript = toStandard(code); // JScript-only syntax (`obj.Item(k) = v`) made parseable, undone on output
   if (jscript.count) log(`jscript: ${jscript.count} call assignment(s)`);
+  if (jscript.anonymous) log(`jscript: ${jscript.anonymous} nameless function declaration(s) wrapped`);
   const tree = new Tree(jscript.code);
   const original = fromStandard(tree.code);
   tree.commit(); // normalise formatting once so "changed" means a real transformation
